@@ -1,11 +1,13 @@
 mod alpha;
 mod animation;
+mod checks;
 mod dedup;
 mod doc;
 mod draco;
 mod geometry;
 mod inspect;
 mod jpeg;
+mod measure;
 mod prune;
 mod refs;
 mod scene;
@@ -23,10 +25,12 @@ struct Settings {
     weld: bool,
     simplify_ratio: Option<f32>,
     simplify_error: f32,
+    lock_border: bool,
     prune: bool,
     fix_alpha: bool,
     sparse_ratio: f32,
     max_texture_size: u32,
+    measured_textures: bool,
     jpeg_quality: f32,
 }
 
@@ -37,14 +41,16 @@ const SETTINGS: Settings = Settings {
     weld: true,
     simplify_ratio: Some(0.8),
     simplify_error: 0.01,
+    lock_border: true,
     prune: true,
     fix_alpha: true,
     sparse_ratio: 0.2,
     max_texture_size: 1024,
+    measured_textures: true,
     jpeg_quality: 75.0,
 };
 
-const USAGE: &str = "usage: glboptimize <input.glb|input.gltf> [output.glb]\n       glboptimize --inspect <file>...";
+const USAGE: &str = "usage: glboptimize <input.glb|input.gltf> [output.glb]\n       glboptimize <folder> [output-folder]\n       glboptimize --inspect <file-or-folder>...";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,11 +59,18 @@ fn main() -> ExitCode {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
-        Some("--inspect") => args[1..].iter().try_for_each(|p| inspect::run(Path::new(p))),
+        Some("--inspect") => args[1..].iter().try_for_each(|p| {
+            model_files(Path::new(p), None)?.iter().try_for_each(|f| inspect::run(f))
+        }),
         Some(input) => {
             let input = PathBuf::from(input);
-            let output = args.get(1).map(PathBuf::from).unwrap_or_else(|| default_output(&input));
-            run(&input, &output, &SETTINGS)
+            if input.is_dir() {
+                let output = args.get(1).map(PathBuf::from).unwrap_or_else(|| sibling(&input, "-optimized"));
+                run_folder(&input, &output, &SETTINGS)
+            } else {
+                let output = args.get(1).map(PathBuf::from).unwrap_or_else(|| default_output(&input));
+                run(&input, &output, &SETTINGS).map(|_| ())
+            }
         }
     };
     match result {
@@ -67,6 +80,73 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let name = path.file_name().map_or("models".into(), |n| n.to_string_lossy());
+    path.with_file_name(format!("{name}{suffix}"))
+}
+
+fn is_model(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb") || e.eq_ignore_ascii_case("gltf"))
+}
+
+/// A single file, or every .glb and .gltf under a folder, skipping `exclude`.
+fn model_files(path: &Path, exclude: Option<&Path>) -> doc::Result<Vec<PathBuf>> {
+    if !path.is_dir() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let p = entry?.path();
+            if exclude.is_some_and(|e| p.starts_with(e)) {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if is_model(&p) {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Optimizes every model under `input` into the same layout under `output`.
+fn run_folder(input: &Path, output: &Path, s: &Settings) -> doc::Result<()> {
+    let files = model_files(input, Some(output))?;
+    if files.is_empty() {
+        return Err(format!("no .glb or .gltf files in {}", input.display()).into());
+    }
+    let (mut before, mut after, mut failed) = (0u64, 0u64, Vec::new());
+    for file in &files {
+        let target = output.join(file.strip_prefix(input)?).with_extension("glb");
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match run(file, &target, s) {
+            Ok((b, a)) => {
+                before += b;
+                after += a;
+            }
+            Err(e) => {
+                eprintln!("error: {}: {e}", file.display());
+                failed.push(file);
+            }
+        }
+    }
+    println!(
+        "{} of {} files optimized into {}: {:.2} MB -> {:.2} MB",
+        files.len() - failed.len(),
+        files.len(),
+        output.display(),
+        before as f64 / 1e6,
+        after as f64 / 1e6
+    );
+    if failed.is_empty() { Ok(()) } else { Err(format!("{} files failed", failed.len()).into()) }
 }
 
 fn default_output(input: &Path) -> PathBuf {
@@ -97,7 +177,7 @@ fn record_provenance(doc: &mut doc::Doc, input: &Path, changes: &[String]) -> do
     Ok(())
 }
 
-fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<()> {
+fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
     let mut warnings = Vec::new();
     let mut changes = Vec::new();
     let mut doc = doc::read(input)?;
@@ -121,7 +201,7 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<()> {
         changes.push("welded identical vertices".into());
     }
     if let Some(ratio) = s.simplify_ratio {
-        geometry::simplify(&mut doc, ratio, s.simplify_error);
+        geometry::simplify(&mut doc, ratio, s.simplify_error, s.lock_border, &mut warnings);
     }
     animation::run(&mut doc);
     if s.dedup {
@@ -138,7 +218,8 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<()> {
     if s.fix_alpha {
         alpha::fix(&mut doc, &mut changes);
     }
-    textures::optimize(&mut doc, s.max_texture_size, s.jpeg_quality, &mut warnings);
+    textures::optimize(&mut doc, s.max_texture_size, s.jpeg_quality, s.measured_textures, &mut warnings, &mut changes);
+    warnings.extend(checks::uv_issues(&doc));
     changes.push(format!(
         "textures fit to {} px, JPEG quality {} or PNG where alpha is used, losslessly recompressed",
         s.max_texture_size, s.jpeg_quality
@@ -151,7 +232,7 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<()> {
     for w in &warnings {
         eprintln!("warning: {w}");
     }
-    for c in changes.iter().filter(|c| c.starts_with("material")) {
+    for c in changes.iter().filter(|c| c.starts_with("material") || c.contains("measured downscale")) {
         println!("{c}");
     }
     let after = bytes.len() as u64;
@@ -163,5 +244,5 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<()> {
         after as f64 / 1e6,
         100.0 - after as f64 * 100.0 / before.max(1) as f64
     );
-    Ok(())
+    Ok((before, after))
 }

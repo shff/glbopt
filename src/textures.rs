@@ -8,7 +8,7 @@ use json::material::AlphaMode;
 use json::validation::Checked;
 
 use crate::doc::{self, Doc, Result};
-use crate::{jpeg, refs};
+use crate::{inspect, jpeg, measure, refs};
 
 /// Images whose alpha channel some material may read: base color of a MASK or
 /// BLEND material, or any texture slot added by an extension.
@@ -67,8 +67,35 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>> {
 
 /// Shrinks textures to fit `max_size`, then stores them as JPEG, or as PNG when
 /// they have transparent pixels that a material reads.
-pub fn optimize(doc: &mut Doc, max_size: u32, quality: f32, warnings: &mut Vec<String>) {
+/// Smallest size worth testing in the measured downscale.
+const MIN_MEASURED_SIZE: u32 = 256;
+
+/// Halves an opaque texture below the cap while the extra error over the
+/// capped encode stays within every slot's limits. Returns the smaller encode.
+fn measured_downscale(full: &DynamicImage, capped: &[u8], quality: f32, roles: &[measure::Role]) -> Result<Option<(Vec<u8>, u32)>> {
+    let reference = image::load_from_memory(capped)?.to_rgb8();
+    let (rw, rh) = reference.dimensions();
+    let longest = full.width().max(full.height()) as f32;
+    let mut size = rw.max(rh) / 2;
+    let mut best = None;
+    while size >= MIN_MEASURED_SIZE {
+        let scale = size as f32 / longest;
+        let w = ((full.width() as f32 * scale).round() as u32).max(1);
+        let h = ((full.height() as f32 * scale).round() as u32).max(1);
+        let candidate = encode_jpeg(&full.resize_exact(w, h, FilterType::Lanczos3).to_rgb8(), quality)?;
+        let back = image::load_from_memory(&candidate)?.resize_exact(rw, rh, FilterType::Triangle).to_rgb8();
+        if !measure::passes(&reference, &back, roles) {
+            break;
+        }
+        best = Some((candidate, size));
+        size /= 2;
+    }
+    Ok(best)
+}
+
+pub fn optimize(doc: &mut Doc, max_size: u32, quality: f32, measured: bool, warnings: &mut Vec<String>, changes: &mut Vec<String>) {
     let alpha_read = alpha_read(&doc.root);
+    let roles: Vec<Option<Vec<measure::Role>>> = inspect::image_slots(&doc.root).iter().map(|s| measure::roles(s)).collect();
     for i in 0..doc.images.len() {
         let name = doc.root.images[i].name.clone().unwrap_or_else(|| format!("image {i}"));
         let original = &doc.images[i];
@@ -87,7 +114,8 @@ pub fn optimize(doc: &mut Doc, max_size: u32, quality: f32, warnings: &mut Vec<S
 
         let (w, h) = (img.width(), img.height());
         let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
-        let resized = scale < 1.0;
+        let mut resized = scale < 1.0;
+        let full = img.clone();
         let img = if resized {
             let nw = ((w as f32 * scale).round() as u32).max(1);
             let nh = ((h as f32 * scale).round() as u32).max(1);
@@ -98,13 +126,24 @@ pub fn optimize(doc: &mut Doc, max_size: u32, quality: f32, warnings: &mut Vec<S
 
         let transparent = alpha_read[i] && img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
         let encoded = if transparent { encode_png(&img) } else { encode_jpeg(&img.to_rgb8(), quality) };
-        let encoded = match encoded {
+        let mut encoded = match encoded {
             Ok(bytes) => bytes,
             Err(e) => {
                 warnings.push(format!("{name}: could not encode ({e}), kept as-is"));
                 continue;
             }
         };
+        if let (true, false, Some(roles)) = (measured, transparent, &roles[i]) {
+            match measured_downscale(&full, &encoded, quality, roles) {
+                Ok(Some((smaller, size))) => {
+                    changes.push(format!("{name}: measured downscale to {size} px"));
+                    encoded = smaller;
+                    resized = true;
+                }
+                Ok(None) => {}
+                Err(e) => warnings.push(format!("{name}: measured downscale failed ({e})")),
+            }
+        }
 
         let encoded_mime = if transparent { "image/png" } else { "image/jpeg" };
         let (bytes, mime) = if resized {

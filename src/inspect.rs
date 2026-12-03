@@ -6,7 +6,7 @@ use gltf_json as json;
 use json::mesh::{Mode, Primitive, Semantic};
 use json::validation::Checked;
 
-use crate::alpha;
+use crate::{alpha, checks};
 use crate::doc::{self, Doc, Result};
 use crate::refs;
 
@@ -53,7 +53,7 @@ fn thousands(n: usize) -> String {
 }
 
 /// Material slots each image is bound to, such as "baseColor" or "normal".
-fn image_slots(root: &json::Root) -> Vec<Vec<String>> {
+pub fn image_slots(root: &json::Root) -> Vec<Vec<String>> {
     let mut texture_slots: Vec<Vec<String>> = vec![Vec::new(); root.textures.len()];
     for m in &root.materials {
         let pbr = &m.pbr_metallic_roughness;
@@ -169,13 +169,27 @@ pub fn run(path: &Path) -> Result<()> {
                     attributes.insert(doc::semantic_name(s), ());
                 }
             }
+            let mut topology = checks::Topology::default();
+            for p in &mesh.primitives {
+                if let Some(t) = checks::triangle_indices(&doc, p).and_then(|ix| checks::topology(&doc, p, &ix)) {
+                    topology.open += t.open;
+                    topology.non_manifold += t.non_manifold;
+                    topology.degenerate += t.degenerate;
+                }
+            }
+            let shape = if topology.is_watertight() {
+                "watertight".to_string()
+            } else {
+                format!("open edges {}, non-manifold {}", topology.open, topology.non_manifold)
+            };
             println!(
-                "  #{i} {:<24} primitives {:<3} triangles {:>9}  vertices {:>9}  {}",
+                "  #{i} {:<24} primitives {:<3} triangles {:>9}  vertices {:>9}  {}  {shape}{}",
                 mesh.name.as_deref().unwrap_or("-"),
                 mesh.primitives.len(),
                 thousands(tris),
                 thousands(mesh.primitives.iter().map(|p| vertices(&doc, p)).sum()),
-                attributes.into_keys().collect::<Vec<_>>().join(" ")
+                attributes.into_keys().collect::<Vec<_>>().join(" "),
+                if topology.degenerate > 0 { format!(", degenerate {}", topology.degenerate) } else { String::new() }
             );
         }
     }
@@ -212,6 +226,11 @@ pub fn run(path: &Path) -> Result<()> {
                 note
             );
         }
+    }
+    let issues = checks::uv_issues(&doc);
+    if !issues.is_empty() {
+        println!("issues");
+        issues.iter().for_each(|i| println!("  {i}"));
     }
     Ok(())
 }
