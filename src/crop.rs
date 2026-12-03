@@ -8,7 +8,7 @@ use gltf_json as json;
 use image::{DynamicImage, ImageFormat};
 use json::accessor::{ComponentType, Type};
 use json::image::MimeType;
-use json::mesh::Semantic;
+use json::mesh::{Mode, Semantic};
 use json::validation::Checked;
 use json::{Index, Value};
 
@@ -123,7 +123,7 @@ impl Bounds {
     }
 }
 
-fn channel_bounds(doc: &Doc, channel: Channel) -> Option<Bounds> {
+fn channel_bounds(doc: &Doc, channel: Channel) -> Option<(Bounds, Option<f64>)> {
     let (m, p, set) = channel;
     let prim = &doc.root.meshes[m].primitives[p];
     let uv = prim.attributes.get(&Checked::Valid(Semantic::TexCoords(set)))?.value() as u32;
@@ -140,7 +140,16 @@ fn channel_bounds(doc: &Doc, channel: Channel) -> Option<Bounds> {
         }
         b.add(&Bounds { min: [c[0], c[1]], max: [c[0], c[1]] });
     }
-    (b.min[0] <= b.max[0]).then_some(b)
+    let area = matches!(prim.mode, Checked::Valid(Mode::Triangles)).then(|| {
+        used.chunks_exact(3).map(|triangle| {
+            let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| {
+                let i = i as usize * 2;
+                [coords[i] as f64, coords[i + 1] as f64]
+            });
+            ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() * 0.5
+        }).sum()
+    });
+    (b.min[0] <= b.max[0]).then_some((b, area))
 }
 
 fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -221,9 +230,10 @@ pub fn run(doc: &mut Doc, changes: &mut Vec<String>, warnings: &mut Vec<String>)
         if group_channels.is_empty() || unsafe_groups.contains(&group) {
             continue;
         }
-        let Some(bounds) = group_channels.iter().try_fold(Bounds::EMPTY, |mut acc, &c| {
-            acc.add(&channel_bounds(doc, channels[c])?);
-            Some(acc)
+        let Some((bounds, usage)) = group_channels.iter().try_fold((Bounds::EMPTY, Some(0.0)), |(mut acc, usage), &c| {
+            let (bounds, area) = channel_bounds(doc, channels[c])?;
+            acc.add(&bounds);
+            Some((acc, usage.zip(area).map(|(total, area)| total + area)))
         }) else {
             continue;
         };
@@ -243,6 +253,9 @@ pub fn run(doc: &mut Doc, changes: &mut Vec<String>, warnings: &mut Vec<String>)
         }
         let rect = crop_rect(&bounds, grid);
         let (rw, rh) = (rect[2] - rect[0], rect[3] - rect[1]);
+        let uv_area = (bounds.max[0] - bounds.min[0]) * (bounds.max[1] - bounds.min[1]);
+        let usage = usage.map_or_else(|| "unavailable".into(), |area| format!("{:.1}% (overlaps counted)", area * 100.0));
+        println!("images {group_images:?}: UV usage {usage}, UV bounds area {:.1}%, crop keeps {:.1}%", uv_area * 100.0, rw * rh * 100.0);
         if rw * rh > MAX_KEPT_AREA || rw <= 0.0 || rh <= 0.0 {
             continue;
         }
