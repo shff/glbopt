@@ -53,7 +53,7 @@ const SETTINGS: Settings = Settings {
     jpeg_quality: 75.0,
 };
 
-const USAGE: &str = "usage: glboptimize [--max <px>] [--quality <1-100>] <input.glb|input.gltf> [output.glb]\n       glboptimize [--max <px>] [--quality <1-100>] <folder> [output-folder]\n       glboptimize --inspect <file-or-folder>...\n\n  --max <px>          shrink textures so their longest edge is at most <px>\n  --quality <1-100>   JPEG quality for re-encoded textures (default 75)";
+const USAGE: &str = "usage: glboptimize [--max <px>] [--quality <1-100>] <input.glb|input.gltf> [output.glb]\n       glboptimize [--max <px>] [--quality <1-100>] <folder> [output-folder]\n       glboptimize --inspect <file-or-folder>...\n\n  --max <px>          shrink textures so their longest edge is at most <px>\n  --quality <1-100>   starting JPEG quality (default 75)";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -249,7 +249,7 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
     warnings.extend(checks::uv_issues(&doc));
     let cap = s.max_texture_size.map_or(String::new(), |m| format!("fit to {m} px, "));
     changes.push(format!(
-        "textures {cap}JPEG quality {} or PNG where alpha is used, losslessly recompressed",
+        "textures {cap}JPEG quality starting at {}, with PNG for alpha",
         s.jpeg_quality
     ));
     record_provenance(&mut doc, input, &changes)?;
@@ -260,7 +260,10 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
     for w in &warnings {
         eprintln!("warning: {w}");
     }
-    for c in changes.iter().filter(|c| c.starts_with("material") || c.contains("measured downscale") || c.contains("cropped")) {
+    for c in changes.iter().filter(|c| {
+        c.starts_with("material") || c.contains("measured downscale") || c.contains("cropped")
+            || c.contains("JPEG quality raised")
+    }) {
         println!("{c}");
     }
     let after = bytes.len() as u64;

@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use gltf_json as json;
-use image::imageops::FilterType;
+use image::imageops::{FilterType, resize};
 use image::{DynamicImage, ImageFormat, RgbImage};
 use json::image::MimeType;
 use json::material::AlphaMode;
@@ -65,29 +65,68 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>> {
     crush_png(out.get_ref())
 }
 
-/// Shrinks textures to fit `max_size` when given, then stores them as JPEG, or as PNG when
-/// they have transparent pixels that a material reads.
+struct Encoded {
+    bytes: Vec<u8>,
+    jpeg_quality: Option<f32>,
+    within_error_limits: bool,
+}
+
+const MAX_ADAPTIVE_QUALITY: f32 = 95.0;
+
+fn encode_opaque(rgb: &RgbImage, mut quality: f32, reference: Option<(&RgbImage, &[measure::Role])>) -> Result<Option<Encoded>> {
+    let Some((reference, roles)) = reference else {
+        let bytes = encode_jpeg(rgb, quality)?;
+        return Ok(Some(Encoded { bytes, jpeg_quality: Some(quality), within_error_limits: true }));
+    };
+
+    let smaller = rgb.dimensions() != reference.dimensions();
+    let passes = |candidate: &RgbImage| {
+        if smaller {
+            let back = resize(candidate, reference.width(), reference.height(), FilterType::Triangle);
+            measure::passes(reference, &back, roles)
+        } else {
+            measure::passes(reference, candidate, roles)
+        }
+    };
+    if smaller && !passes(rgb) {
+        return Ok(None);
+    }
+    loop {
+        let bytes = encode_jpeg(rgb, quality)?;
+        let decoded = image::load_from_memory(&bytes)?.to_rgb8();
+        let within_error_limits = passes(&decoded);
+        if within_error_limits || quality >= MAX_ADAPTIVE_QUALITY {
+            return Ok(Some(Encoded { bytes, jpeg_quality: Some(quality), within_error_limits }));
+        }
+        quality = ((quality / 5.0).floor() * 5.0 + 5.0).min(MAX_ADAPTIVE_QUALITY);
+    }
+}
+
 /// Smallest size worth testing in the measured downscale.
 const MIN_MEASURED_SIZE: u32 = 512;
 
-/// Halves an opaque texture below the cap while the extra error over the
-/// capped encode stays within every slot's limits. Returns the smaller encode.
-fn measured_downscale(full: &DynamicImage, capped: &[u8], quality: f32, roles: &[measure::Role]) -> Result<Option<(Vec<u8>, u32)>> {
-    let reference = image::load_from_memory(capped)?.to_rgb8();
+/// Halves an opaque texture while the combined resize and encoding error passes.
+fn measured_downscale(full: &DynamicImage, reference: &RgbImage, capped_bytes: usize, quality: f32, roles: &[measure::Role]) -> Result<Option<(Encoded, u32)>> {
     let (rw, rh) = reference.dimensions();
     let longest = full.width().max(full.height()) as f32;
     let mut size = rw.max(rh) / 2;
     let mut best = None;
+    let mut best_bytes = capped_bytes;
     while size >= MIN_MEASURED_SIZE {
         let scale = size as f32 / longest;
         let w = ((full.width() as f32 * scale).round() as u32).max(1);
         let h = ((full.height() as f32 * scale).round() as u32).max(1);
-        let candidate = encode_jpeg(&full.resize_exact(w, h, FilterType::Lanczos3).to_rgb8(), quality)?;
-        let back = image::load_from_memory(&candidate)?.resize_exact(rw, rh, FilterType::Triangle).to_rgb8();
-        if !measure::passes(&reference, &back, roles) {
+        let rgb = full.resize_exact(w, h, FilterType::Lanczos3).to_rgb8();
+        let Some(candidate) = encode_opaque(&rgb, quality, Some((reference, roles)))? else {
+            break;
+        };
+        if !candidate.within_error_limits {
             break;
         }
-        best = Some((candidate, size));
+        if candidate.bytes.len() < best_bytes {
+            best_bytes = candidate.bytes.len();
+            best = Some((candidate, size));
+        }
         size /= 2;
     }
     Ok(best)
@@ -125,16 +164,22 @@ pub fn optimize(doc: &mut Doc, max_size: Option<u32>, quality: f32, measured: bo
         };
 
         let transparent = alpha_read[i] && img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] < 255);
-        let encoded = if transparent { encode_png(&img) } else { encode_jpeg(&img.to_rgb8(), quality) };
+        let rgb = (!transparent).then(|| img.to_rgb8());
+        let reference = rgb.as_ref().zip(roles[i].as_deref());
+        let encoded = match &rgb {
+            Some(rgb) => encode_opaque(rgb, quality, reference),
+            None => encode_png(&img).map(|bytes| Some(Encoded { bytes, jpeg_quality: None, within_error_limits: true })),
+        };
         let mut encoded = match encoded {
-            Ok(bytes) => bytes,
+            Ok(Some(encoded)) => encoded,
+            Ok(None) => continue,
             Err(e) => {
                 warnings.push(format!("{name}: could not encode ({e}), kept as-is"));
                 continue;
             }
         };
-        if let (true, false, Some(roles)) = (measured, transparent, &roles[i]) {
-            match measured_downscale(&full, &encoded, quality, roles) {
+        if let (true, Some((reference, roles))) = (measured, reference) {
+            match measured_downscale(&full, reference, encoded.bytes.len(), quality, roles) {
                 Ok(Some((smaller, size))) => {
                     changes.push(format!("{name}: measured downscale to {size} px"));
                     encoded = smaller;
@@ -145,25 +190,56 @@ pub fn optimize(doc: &mut Doc, max_size: Option<u32>, quality: f32, measured: bo
             }
         }
 
-        let encoded_mime = if transparent { "image/png" } else { "image/jpeg" };
-        let (bytes, mime) = if resized {
-            (encoded, encoded_mime)
-        } else {
-            let lossless = match mime {
+        let lossless = (!resized).then(|| {
+            match mime {
                 Some("image/png") => crush_png(original).ok().map(|b| (b, "image/png")),
                 _ => jpeg::optimize_lossless(original).map(|b| (b, "image/jpeg")),
-            };
-            match [Some((encoded, encoded_mime)), lossless]
-                .into_iter()
-                .flatten()
-                .filter(|(b, _)| b.len() < original.len())
-                .min_by_key(|(b, _)| b.len())
-            {
-                Some(best) => best,
-                None => continue,
             }
+        }).flatten().filter(|(bytes, _)| bytes.len() < original.len() && bytes.len() < encoded.bytes.len());
+
+        let (bytes, mime) = if let Some(lossless) = lossless {
+            lossless
+        } else if resized || encoded.bytes.len() < original.len() {
+            let mime = if let Some(q) = encoded.jpeg_quality {
+                if q > quality {
+                    changes.push(format!("{name}: JPEG quality raised from {quality} to {q}"));
+                }
+                "image/jpeg"
+            } else {
+                "image/png"
+            };
+            (encoded.bytes, mime)
+        } else {
+            continue;
         };
         doc.images[i] = bytes;
         doc.root.images[i].mime_type = Some(MimeType(mime.into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raises_jpeg_quality_to_meet_the_error_limit() {
+        let rgb = RgbImage::from_fn(64, 64, |x, y| image::Rgb([(x + y) as u8; 3]));
+        let roles = [measure::Role::BaseColor];
+        let encoded = encode_opaque(&rgb, 1.0, Some((&rgb, &roles))).unwrap().unwrap();
+        let quality = encoded.jpeg_quality.unwrap();
+        assert!(quality > 1.0);
+        let decoded = image::load_from_memory(&encoded.bytes).unwrap().to_rgb8();
+        assert!(measure::passes(&rgb, &decoded, &roles));
+    }
+
+    #[test]
+    fn uses_quality_95_when_no_jpeg_passes() {
+        let rgb = RgbImage::from_fn(16, 16, |x, y| {
+            if (x + y) % 2 == 0 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) }
+        });
+        let encoded = encode_opaque(&rgb, 90.0, Some((&rgb, &[measure::Role::BaseColor]))).unwrap().unwrap();
+        assert_eq!(encoded.jpeg_quality, Some(95.0));
+        assert!(!encoded.within_error_limits);
+        assert_eq!(doc::detect_mime(&encoded.bytes), Some("image/jpeg"));
     }
 }
