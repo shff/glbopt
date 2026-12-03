@@ -1,6 +1,7 @@
 mod alpha;
 mod animation;
 mod checks;
+mod crop;
 mod dedup;
 mod doc;
 mod draco;
@@ -28,6 +29,7 @@ struct Settings {
     lock_border: bool,
     prune: bool,
     fix_alpha: bool,
+    crop_textures: bool,
     sparse_ratio: f32,
     max_texture_size: u32,
     measured_textures: bool,
@@ -44,6 +46,7 @@ const SETTINGS: Settings = Settings {
     lock_border: true,
     prune: true,
     fix_alpha: true,
+    crop_textures: true,
     sparse_ratio: 0.2,
     max_texture_size: 1024,
     measured_textures: true,
@@ -218,6 +221,9 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
     if s.fix_alpha {
         alpha::fix(&mut doc, &mut changes);
     }
+    if s.crop_textures {
+        crop::run(&mut doc, &mut changes, &mut warnings);
+    }
     textures::optimize(&mut doc, s.max_texture_size, s.jpeg_quality, s.measured_textures, &mut warnings, &mut changes);
     warnings.extend(checks::uv_issues(&doc));
     changes.push(format!(
@@ -232,7 +238,7 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
     for w in &warnings {
         eprintln!("warning: {w}");
     }
-    for c in changes.iter().filter(|c| c.starts_with("material") || c.contains("measured downscale")) {
+    for c in changes.iter().filter(|c| c.starts_with("material") || c.contains("measured downscale") || c.contains("cropped")) {
         println!("{c}");
     }
     let after = bytes.len() as u64;
