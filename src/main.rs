@@ -13,6 +13,7 @@ mod prune;
 mod refs;
 mod scene;
 mod textures;
+mod uv_transform;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -228,6 +229,7 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
         geometry::simplify(&mut doc, s.simplify_error, s.lock_border, &mut warnings);
     }
     animation::run(&mut doc);
+    uv_transform::run(&mut doc, &mut changes, &mut warnings);
     if s.dedup {
         dedup::accessors(&mut doc);
     }
@@ -262,7 +264,7 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
     }
     for c in changes.iter().filter(|c| {
         c.starts_with("material") || c.contains("measured downscale") || c.contains("cropped")
-            || c.contains("JPEG quality raised")
+            || c.contains("JPEG quality raised") || c.starts_with("baked ")
     }) {
         println!("{c}");
     }
