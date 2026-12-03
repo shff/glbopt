@@ -31,7 +31,7 @@ struct Settings {
     fix_alpha: bool,
     crop_textures: bool,
     sparse_ratio: f32,
-    max_texture_size: u32,
+    max_texture_size: Option<u32>,
     measured_textures: bool,
     jpeg_quality: f32,
 }
@@ -48,15 +48,36 @@ const SETTINGS: Settings = Settings {
     fix_alpha: true,
     crop_textures: true,
     sparse_ratio: 0.2,
-    max_texture_size: 1024,
+    max_texture_size: None,
     measured_textures: true,
     jpeg_quality: 75.0,
 };
 
-const USAGE: &str = "usage: glboptimize <input.glb|input.gltf> [output.glb]\n       glboptimize <folder> [output-folder]\n       glboptimize --inspect <file-or-folder>...";
+const USAGE: &str = "usage: glboptimize [--max <px>] [--quality <1-100>] <input.glb|input.gltf> [output.glb]\n       glboptimize [--max <px>] [--quality <1-100>] <folder> [output-folder]\n       glboptimize --inspect <file-or-folder>...\n\n  --max <px>          shrink textures so their longest edge is at most <px>\n  --quality <1-100>   JPEG quality for re-encoded textures (default 75)";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut settings = SETTINGS;
+    if let Some(i) = args.iter().position(|a| a == "--max") {
+        match args.get(i + 1).and_then(|v| v.parse::<u32>().ok()).filter(|&v| v > 0) {
+            Some(max) => settings.max_texture_size = Some(max),
+            None => {
+                eprintln!("error: --max needs a size in pixels\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+        args.drain(i..i + 2);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--quality") {
+        match args.get(i + 1).and_then(|v| v.parse::<f32>().ok()).filter(|v| (1.0..=100.0).contains(v)) {
+            Some(quality) => settings.jpeg_quality = quality,
+            None => {
+                eprintln!("error: --quality needs a JPEG quality from 1 to 100\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+        args.drain(i..i + 2);
+    }
     let result = match args.first().map(String::as_str) {
         None | Some("-h" | "--help") => {
             eprintln!("{USAGE}");
@@ -69,10 +90,10 @@ fn main() -> ExitCode {
             let input = PathBuf::from(input);
             if input.is_dir() {
                 let output = args.get(1).map(PathBuf::from).unwrap_or_else(|| sibling(&input, "-optimized"));
-                run_folder(&input, &output, &SETTINGS)
+                run_folder(&input, &output, &settings)
             } else {
                 let output = args.get(1).map(PathBuf::from).unwrap_or_else(|| default_output(&input));
-                run(&input, &output, &SETTINGS).map(|_| ())
+                run(&input, &output, &settings).map(|_| ())
             }
         }
     };
@@ -226,9 +247,10 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
     }
     textures::optimize(&mut doc, s.max_texture_size, s.jpeg_quality, s.measured_textures, &mut warnings, &mut changes);
     warnings.extend(checks::uv_issues(&doc));
+    let cap = s.max_texture_size.map_or(String::new(), |m| format!("fit to {m} px, "));
     changes.push(format!(
-        "textures fit to {} px, JPEG quality {} or PNG where alpha is used, losslessly recompressed",
-        s.max_texture_size, s.jpeg_quality
+        "textures {cap}JPEG quality {} or PNG where alpha is used, losslessly recompressed",
+        s.jpeg_quality
     ));
     record_provenance(&mut doc, input, &changes)?;
 

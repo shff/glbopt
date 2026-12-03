@@ -65,7 +65,7 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>> {
     crush_png(out.get_ref())
 }
 
-/// Shrinks textures to fit `max_size`, then stores them as JPEG, or as PNG when
+/// Shrinks textures to fit `max_size` when given, then stores them as JPEG, or as PNG when
 /// they have transparent pixels that a material reads.
 /// Smallest size worth testing in the measured downscale.
 const MIN_MEASURED_SIZE: u32 = 256;
@@ -93,7 +93,7 @@ fn measured_downscale(full: &DynamicImage, capped: &[u8], quality: f32, roles: &
     Ok(best)
 }
 
-pub fn optimize(doc: &mut Doc, max_size: u32, quality: f32, measured: bool, warnings: &mut Vec<String>, changes: &mut Vec<String>) {
+pub fn optimize(doc: &mut Doc, max_size: Option<u32>, quality: f32, measured: bool, warnings: &mut Vec<String>, changes: &mut Vec<String>) {
     let alpha_read = alpha_read(&doc.root);
     let roles: Vec<Option<Vec<measure::Role>>> = inspect::image_slots(&doc.root).iter().map(|s| measure::roles(s)).collect();
     for i in 0..doc.images.len() {
@@ -113,7 +113,7 @@ pub fn optimize(doc: &mut Doc, max_size: u32, quality: f32, measured: bool, warn
         };
 
         let (w, h) = (img.width(), img.height());
-        let scale = (max_size as f32 / w.max(h) as f32).min(1.0);
+        let scale = max_size.map_or(1.0, |m| (m as f32 / w.max(h) as f32).min(1.0));
         let mut resized = scale < 1.0;
         let full = img.clone();
         let img = if resized {
