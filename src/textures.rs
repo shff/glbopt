@@ -68,7 +68,7 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>> {
 /// Shrinks textures to fit `max_size` when given, then stores them as JPEG, or as PNG when
 /// they have transparent pixels that a material reads.
 /// Smallest size worth testing in the measured downscale.
-const MIN_MEASURED_SIZE: u32 = 256;
+const MIN_MEASURED_SIZE: u32 = 512;
 
 /// Halves an opaque texture below the cap while the extra error over the
 /// capped encode stays within every slot's limits. Returns the smaller encode.
