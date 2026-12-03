@@ -24,7 +24,7 @@ struct Settings {
     flatten: bool,
     join: bool,
     weld: bool,
-    simplify_ratio: Option<f32>,
+    simplify: bool,
     simplify_error: f32,
     lock_border: bool,
     prune: bool,
@@ -41,7 +41,7 @@ const SETTINGS: Settings = Settings {
     flatten: true,
     join: true,
     weld: true,
-    simplify_ratio: Some(0.8),
+    simplify: true,
     simplify_error: 0.01,
     lock_border: true,
     prune: true,
@@ -203,8 +203,8 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
         geometry::weld(&mut doc);
         changes.push("welded identical vertices".into());
     }
-    if let Some(ratio) = s.simplify_ratio {
-        geometry::simplify(&mut doc, ratio, s.simplify_error, s.lock_border, &mut warnings);
+    if s.simplify {
+        geometry::simplify(&mut doc, s.simplify_error, s.lock_border, &mut warnings);
     }
     animation::run(&mut doc);
     if s.dedup {
