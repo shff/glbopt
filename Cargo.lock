@@ -190,8 +190,10 @@ dependencies = [
  "draco-core",
  "gltf-json",
  "image",
+ "libc",
  "meshopt",
  "mozjpeg",
+ "mozjpeg-sys",
  "oxipng",
  "serde_json",
 ]

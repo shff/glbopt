@@ -8,7 +8,7 @@ use json::material::AlphaMode;
 use json::validation::Checked;
 
 use crate::doc::{self, Doc, Result};
-use crate::refs;
+use crate::{jpeg, refs};
 
 /// Images whose alpha channel some material may read: base color of a MASK or
 /// BLEND material, or any texture slot added by an extension.
@@ -106,15 +106,23 @@ pub fn optimize(doc: &mut Doc, max_size: u32, quality: f32, warnings: &mut Vec<S
             }
         };
 
-        let (bytes, mime) = if resized || encoded.len() < original.len() {
-            (encoded, if transparent { "image/png" } else { "image/jpeg" })
-        } else if mime == Some("image/png") {
-            match crush_png(original) {
-                Ok(crushed) if crushed.len() < original.len() => (crushed, "image/png"),
-                _ => continue,
-            }
+        let encoded_mime = if transparent { "image/png" } else { "image/jpeg" };
+        let (bytes, mime) = if resized {
+            (encoded, encoded_mime)
         } else {
-            continue;
+            let lossless = match mime {
+                Some("image/png") => crush_png(original).ok().map(|b| (b, "image/png")),
+                _ => jpeg::optimize_lossless(original).map(|b| (b, "image/jpeg")),
+            };
+            match [Some((encoded, encoded_mime)), lossless]
+                .into_iter()
+                .flatten()
+                .filter(|(b, _)| b.len() < original.len())
+                .min_by_key(|(b, _)| b.len())
+            {
+                Some(best) => best,
+                None => continue,
+            }
         };
         doc.images[i] = bytes;
         doc.root.images[i].mime_type = Some(MimeType(mime.into()));
