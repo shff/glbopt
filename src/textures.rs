@@ -56,7 +56,12 @@ fn encode_jpeg(rgb: &RgbImage, quality: f32) -> Result<Vec<u8>> {
 fn crush_png(png: &[u8]) -> Result<Vec<u8>> {
     let mut options = oxipng::Options::from_preset(4);
     options.strip = oxipng::StripChunks::Safe;
+    options.palette_reduction = false;
     Ok(oxipng::optimize_from_memory(png, &options)?)
+}
+
+fn is_indexed_png(bytes: &[u8]) -> bool {
+    doc::detect_mime(bytes) == Some("image/png") && bytes.get(25) == Some(&3)
 }
 
 fn encode_png(img: &DynamicImage) -> Result<Vec<u8>> {
@@ -132,11 +137,15 @@ fn measured_downscale(full: &DynamicImage, reference: &RgbImage, capped_bytes: u
     Ok(best)
 }
 
-pub fn optimize(doc: &mut Doc, max_size: Option<u32>, quality: f32, measured: bool, warnings: &mut Vec<String>, changes: &mut Vec<String>) {
+pub fn optimize(doc: &mut Doc, max_size: Option<u32>, quality: f32, measured: bool, warnings: &mut Vec<String>, changes: &mut Vec<String>) -> Result<()> {
     let alpha_read = alpha_read(&doc.root);
     let roles: Vec<Option<Vec<measure::Role>>> = inspect::image_slots(&doc.root).iter().map(|s| measure::roles(s)).collect();
     for i in 0..doc.images.len() {
         let name = doc.root.images[i].name.clone().unwrap_or_else(|| format!("image {i}"));
+        if is_indexed_png(&doc.images[i]) {
+            let result = image::load_from_memory(&doc.images[i]).map_err(Into::into).and_then(|img| encode_png(&img));
+            doc.images[i] = result.map_err(|e| format!("{name}: could not expand indexed PNG ({e})"))?;
+        }
         let original = &doc.images[i];
         let mime = doc::detect_mime(original);
         if !matches!(mime, Some("image/png" | "image/jpeg")) {
@@ -215,11 +224,30 @@ pub fn optimize(doc: &mut Doc, max_size: Option<u32>, quality: f32, measured: bo
         doc.images[i] = bytes;
         doc.root.images[i].mime_type = Some(MimeType(mime.into()));
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optimizer_expands_indexed_png_without_changing_pixels() {
+        let palette = vec![[17, 83, 149, 255].into()];
+        let indexed = oxipng::RawImage::new(1, 1, oxipng::ColorType::Indexed { palette }, oxipng::BitDepth::Eight, vec![0]).unwrap();
+        let mut options = oxipng::Options::from_preset(0);
+        options.color_type_reduction = false;
+        let indexed = indexed.create_optimized_png(&options).unwrap();
+        assert!(is_indexed_png(&indexed));
+
+        let root = serde_json::from_value(serde_json::json!({"asset": {"version": "2.0"}, "images": [{"mimeType": "image/png"}]})).unwrap();
+        let mut doc = Doc { root, data: vec![], images: vec![indexed], input_size: 0 };
+        optimize(&mut doc, None, 75.0, false, &mut Vec::new(), &mut Vec::new()).unwrap();
+        let bytes = &doc.images[0];
+        assert_eq!(doc::detect_mime(bytes), Some("image/png"));
+        assert!(!is_indexed_png(bytes));
+        assert_eq!(image::load_from_memory(bytes).unwrap().to_rgba8().get_pixel(0, 0).0, [17, 83, 149, 255]);
+    }
 
     #[test]
     fn raises_jpeg_quality_to_meet_the_error_limit() {

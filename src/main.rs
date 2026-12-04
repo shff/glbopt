@@ -247,7 +247,7 @@ fn run(input: &Path, output: &Path, s: &Settings) -> doc::Result<(u64, u64)> {
     if s.crop_textures {
         crop::run(&mut doc, &mut changes, &mut warnings);
     }
-    textures::optimize(&mut doc, s.max_texture_size, s.jpeg_quality, s.measured_textures, &mut warnings, &mut changes);
+    textures::optimize(&mut doc, s.max_texture_size, s.jpeg_quality, s.measured_textures, &mut warnings, &mut changes)?;
     warnings.extend(checks::uv_issues(&doc));
     let cap = s.max_texture_size.map_or(String::new(), |m| format!("fit to {m} px, "));
     changes.push(format!(
